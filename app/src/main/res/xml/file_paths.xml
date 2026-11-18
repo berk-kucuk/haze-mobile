@@ -1,5 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!--
+  What the FileProvider may hand out: only the camera's capture directory
+  (ChatScreen.createImageUri). It used to be all of cache/ and all of files/ —
+  the saved-session vault included — reachable by any URI this app granted.
+-->
 <paths>
-    <cache-path name="captures" path="." />
-    <files-path name="files" path="." />
+    <cache-path name="captures" path="captures/" />
 </paths>

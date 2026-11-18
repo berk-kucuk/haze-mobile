@@ -18,9 +18,9 @@ class VaultLockTest {
     private val password = "correct horse battery staple"
 
     @Test
-    fun newHashesAreScrypt() {
-        assertTrue(VaultLock.makeLockHash(password).startsWith("scrypt$"))
-        assertTrue(VaultLock.makeDecoyHash(password).startsWith("scrypt$"))
+    fun newHashesAreSaltedScrypt() {
+        assertTrue(VaultLock.makeLockHash(password).startsWith("scrypt2$"))
+        assertTrue(VaultLock.makeDecoyHash(password).startsWith("scrypt2$"))
     }
 
     @Test
@@ -66,8 +66,39 @@ class VaultLockTest {
     }
 
     @Test
-    fun hashIsStableAcrossCalls() {
-        assertEquals(VaultLock.makeLockHash(password), VaultLock.makeLockHash(password))
+    fun everyHashHasItsOwnSalt() {
+        // H8: one fixed salt for every installation let one precomputed table
+        // attack every user's lock at once.
+        assertNotEquals(VaultLock.makeLockHash(password), VaultLock.makeLockHash(password))
+    }
+
+    @Test
+    fun fixedSaltScryptHashStillVerifiesAndIsFlagged() {
+        val old = "scrypt$" + org.bouncycastle.crypto.generators.SCrypt.generate(
+            password.toByteArray(Charsets.UTF_8), "haze_vault_lock_v1".toByteArray(Charsets.UTF_8),
+            1 shl 15, 8, 1, 32,
+        ).joinToString("") { "%02x".format(it) }
+        assertTrue(VaultLock.checkLock(password, old))
+        assertFalse(VaultLock.checkLock("wrong", old))
+        assertTrue(VaultLock.isLegacyHash(old))
+    }
+
+    @Test
+    fun desktopHashOpensOnMobile() {
+        // Written by desktop vault.py's make_lock_hash("pw"): same format.
+        assertTrue(VaultLock.checkLock("pw", DESKTOP_HASH))
+        assertFalse(VaultLock.checkLock("px", DESKTOP_HASH))
+    }
+
+    @Test
+    fun malformedHashNeverMatches() {
+        for (h in listOf("scrypt2$", "scrypt2\$zz\$00", "scrypt2\$\$abcd", "scrypt2\$00")) {
+            assertFalse(h, VaultLock.checkLock(password, h))
+        }
+    }
+
+    private companion object {
+        const val DESKTOP_HASH = "scrypt2\$8fe917923b42830de910edcb19c95d88\$cbd78676771df60204e5179d9399670eded6fb7493214de26a95b7bf5d06c378"
     }
 
     private fun legacyPbkdf2Hex(password: String, salt: String): String {

@@ -1,6 +1,7 @@
 package com.haze.mobile.net
 
 import com.haze.mobile.crypto.PasswordHash
+import com.haze.mobile.crypto.SessionAuth
 import com.haze.mobile.crypto.SessionCrypto
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -18,6 +19,7 @@ import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
@@ -34,11 +36,22 @@ import java.util.concurrent.ConcurrentHashMap
 class ChatServer(
     private val hostNick: String,
     private val localPort: Int,
-    sessionPassword: String,
+    private val sessionPassword: String,
     private val onEvent: (JsonObject) -> Unit,
 ) {
+    // v2 key (crypto/SessionAuth.kt), bound to this host's onion address —
+    // set by setOnionAddress() once Tor has published the service.
+    @Volatile private var authKey: ByteArray? = null
+
+    /** The address clients reach this host at. Until it is set a v2 join
+     *  cannot be verified and is refused. */
+    fun setOnionAddress(onion: String) {
+        if (sessionPassword.isNotEmpty() && SessionAuth.onionId(onion).isNotEmpty()) {
+            authKey = SessionAuth.authKey(sessionPassword, onion)
+        }
+    }
+
     // One shared session key for the whole group (mirrors server.py).
-    private val crypto = SessionCrypto().apply { generateSessionKey() }
     private val passwordHash = PasswordHash.hash(sessionPassword)
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -46,7 +59,42 @@ class ChatServer(
     private val clients = ConcurrentHashMap<String, ClientConn>()
     @Volatile private var serverSocket: ServerSocket? = null
 
-    private class ClientConn(val socket: Socket, val out: OutputStream) {
+    /** Shared with [WebChatServer]: one brake for both join paths. */
+    val passwordThrottle = PasswordThrottle()
+
+    // Every nick handed out in this session, native and web alike, kept after
+    // its owner leaves (mirrors server.py's _used_nicks). A nick is the only
+    // identity the protocol has — clients accept delete/edit/file chunks only
+    // from the nick that wrote the message or started the transfer — so a
+    // newcomer who could take a departed user's nick could edit and delete
+    // everything they wrote.
+    private val usedNicks = mutableSetOf(hostNick)
+
+    /**
+     * Reserve a nick nobody has had in this session, based on [wanted].
+     * Check and reserve happen under one lock: two handshakes running at the
+     * same time must never both get "bob" (the second would then replace the
+     * first's connection in [clients]).
+     */
+    @Synchronized
+    fun claimNick(wanted: String): String {
+        var nick = wanted
+        var i = 2
+        while (nick in usedNicks || clients.containsKey(nick)) {
+            nick = "${wanted}_$i"
+            i++
+        }
+        usedNicks += nick
+        return nick
+    }
+
+    /**
+     * One native client. [crypto] is this connection's own key (audit H14):
+     * with one group key for all, a user who left or was kicked kept a key
+     * that decrypted everyone else's traffic. The host decrypts each frame and
+     * re-encrypts it per recipient anyway, so clients notice nothing.
+     */
+    private class ClientConn(val socket: Socket, val out: OutputStream, val crypto: SessionCrypto) {
         val sendMutex = Mutex()
     }
 
@@ -130,9 +178,8 @@ class ChatServer(
 
     fun stop() {
         runCatching { serverSocket?.close() }
-        clients.values.forEach { runCatching { it.socket.close() } }
+        clients.values.forEach { runCatching { it.socket.close() }; it.crypto.wipe() }
         clients.clear()
-        crypto.wipe()
         scope.cancel()
     }
 
@@ -146,8 +193,9 @@ class ChatServer(
     /** Nicks of the currently connected native TCP clients (host nick excluded). */
     val clientNicks: Set<String> get() = clients.keys.toSet()
 
-    /** AES-GCM key browser clients share — see [SessionCrypto.webTrafficKey]. */
-    fun webTrafficKey(): ByteArray = crypto.webTrafficKey()
+    /** A fresh AES-GCM key for one browser connection (audit H14): no longer
+     *  one key shared by every browser guest. Same as desktop. */
+    fun webTrafficKey(): ByteArray = ByteArray(32).also { java.security.SecureRandom().nextBytes(it) }
 
     /** Accept a chat from a browser client: echo to the host UI, relay to TCP clients. */
     suspend fun receiveWebChat(
@@ -226,24 +274,54 @@ class ChatServer(
             val clientPub = hello.str("public_key")
             var n = sanitizeNick(hello["nick"]?.jsonPrimitive?.content ?: "anon")
 
-            // Step 1b: password check
-            if (passwordHash.isNotEmpty() &&
-                hello["password_hash"]?.jsonPrimitive?.content != passwordHash
-            ) {
-                Framing.writeMessage(out, encode(Protocol.authFailed()))
-                runCatching { socket.close() }; return
+            // Step 1b: password check — throttled and constant-time, like
+            // desktop: it used to accept unlimited guesses, compared with !=.
+            if (passwordHash.isNotEmpty()) {
+                val ok = if (hello["auth"]?.jsonPrimitive?.content == SessionAuth.VERSION.toString()) {
+                    // v2: a one-time challenge, answered with a proof bound to
+                    // this onion and to the client's own key.
+                    val challenge = SessionAuth.newChallenge()
+                    Framing.writeMessage(out, encode(Protocol.challenge(challenge)))
+                    socket.soTimeout = AUTH_TIMEOUT_MS
+                    val answer = decode(Framing.readMessage(inp))
+                    socket.soTimeout = 0
+                    val given = if (answer["type"]?.jsonPrimitive?.content == "auth")
+                        answer["proof"]?.jsonPrimitive?.content ?: "" else ""
+                    val expected = authKey?.let { SessionAuth.proof(it, challenge, clientPub) }
+                    passwordThrottle.check {
+                        expected != null && MessageDigest.isEqual(
+                            given.toByteArray(Charsets.UTF_8), expected.toByteArray(Charsets.UTF_8))
+                    }
+                } else {
+                    // v1 digest: older clients (and the browser page, which
+                    // comes from this host anyway). Accepted for compatibility.
+                    val given = hello["password_hash"]?.jsonPrimitive?.content ?: ""
+                    passwordThrottle.check {
+                        MessageDigest.isEqual(given.toByteArray(Charsets.UTF_8),
+                                              passwordHash.toByteArray(Charsets.UTF_8))
+                    }
+                }
+                if (!ok) {
+                    Framing.writeMessage(out, encode(Protocol.authFailed()))
+                    runCatching { socket.close() }; return
+                }
             }
 
-            // Deduplicate nick
-            if (clients.containsKey(n) || n == hostNick) n = "${n}_${clients.size + 1}"
+            // A nick of its own for the whole session. The suffix used to be
+            // clients.size+1, taken once and never re-checked: after someone
+            // left it could name a user still present ("bob", "carol", "bob_3";
+            // carol leaves; the next "bob" became "bob_3" too) and overwrite
+            // that user's connection.
+            n = claimNick(n)
             nick = n
 
-            // Step 2: wrap + send welcome
-            val (nonce, ct) = crypto.wrapSessionKey(clientPub)
-            Framing.writeMessage(out, encode(Protocol.welcome(crypto.publicKeyB64, nonce, ct)))
+            // Step 2: this connection's own key, wrapped for it
+            val connCrypto = SessionCrypto().apply { generateSessionKey() }
+            val (nonce, ct) = connCrypto.wrapSessionKey(clientPub)
+            Framing.writeMessage(out, encode(Protocol.welcome(connCrypto.publicKeyB64, nonce, ct)))
 
             // Step 3: current userlist (encrypted)
-            val conn = ClientConn(socket, out)
+            val conn = ClientConn(socket, out, connCrypto)
             val users = listOf(hostNick) + clients.keys.toList()
             sendEncrypted(conn, Protocol.userlist(users))
 
@@ -259,7 +337,7 @@ class ChatServer(
             while (true) {
                 val frame = decode(Framing.readMessage(inp))
                 if (frame["type"]?.jsonPrimitive?.content != "encrypted") continue
-                val inner = decode(crypto.decrypt(frame.str("nonce"), frame.str("ciphertext")))
+                val inner = decode(conn.crypto.decrypt(frame.str("nonce"), frame.str("ciphertext")))
                 when (inner["type"]?.jsonPrimitive?.content) {
                     "chat", "typing", "delete", "edit", "file_start", "file_chunk", "file_end" -> {
                         val m = withNick(inner, n)
@@ -272,9 +350,11 @@ class ChatServer(
                     }
                     "leave" -> { disconnect(n); return }
                     "panic" -> {
+                        // A guest's panic takes that guest out, not the room:
+                        // only the host is told; the others see them leave.
+                        // Relaying it made every other client wipe and leave.
                         val m = withNick(inner, n)
                         onEvent(m)
-                        broadcast(m)
                         return
                     }
                 }
@@ -300,7 +380,7 @@ class ChatServer(
     }
 
     private suspend fun sendEncrypted(conn: ClientConn, payload: JsonObject) {
-        val (nonce, ct) = crypto.encrypt(encode(payload))
+        val (nonce, ct) = conn.crypto.encrypt(encode(payload))
         val envelope = Protocol.encrypted(nonce, ct)
         conn.sendMutex.withLock {
             Framing.writeMessage(conn.out, encode(envelope))
@@ -330,12 +410,19 @@ class ChatServer(
         this[key]?.jsonPrimitive?.content ?: throw IOException("missing field: $key")
 
     private fun sanitizeNick(nick: String): String {
-        val cleaned = nick.filter { it.isLetterOrDigit() || it == '_' || it == '-' }.take(20)
+        // ASCII only, the same set as desktop's _sanitize_nick. isLetterOrDigit()
+        // let in every Unicode letter, so "alice" spelled with a Cyrillic "а"
+        // passed for the real alice on every screen.
+        val cleaned = nick.filter { it in NICK_CHARS }.take(20)
         return cleaned.ifEmpty { "anon" }
     }
 
     companion object {
+        /** desktop server.py's _sanitize_nick `allowed` set. */
+        const val NICK_CHARS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
+
         /** Matches desktop server.py's asyncio.wait_for(recv_msg(reader), timeout=30) on the initial hello. */
         private const val HELLO_TIMEOUT_MS = 30_000
+        private const val AUTH_TIMEOUT_MS = 60_000
     }
 }

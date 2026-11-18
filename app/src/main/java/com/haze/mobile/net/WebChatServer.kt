@@ -4,7 +4,6 @@ import android.content.Context
 import com.haze.mobile.crypto.PasswordHash
 import com.haze.mobile.crypto.WebE2E
 import io.ktor.http.ContentType
-import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.install
 import io.ktor.server.cio.CIO
 import io.ktor.server.engine.embeddedServer
@@ -12,7 +11,6 @@ import io.ktor.server.request.uri
 import io.ktor.server.response.respondBytes
 import io.ktor.server.response.respondText
 import io.ktor.server.routing.get
-import io.ktor.server.routing.post
 import io.ktor.server.routing.routing
 import io.ktor.server.websocket.WebSockets
 import io.ktor.server.websocket.webSocket
@@ -22,8 +20,6 @@ import io.ktor.websocket.close
 import io.ktor.websocket.readText
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.ClosedSendChannelException
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.boolean
@@ -57,7 +53,8 @@ import java.util.concurrent.ConcurrentHashMap
  * An installed client runs code the host cannot change. Hence the feature stays
  * opt-in per `SettingsStore.allowWebAccess`.
  *
- * @param onRenewCircuit rotate Tor circuits (NEWNYM); null disables /api/renew.
+ * @param onRenewCircuit rotate Tor circuits (NEWNYM) for a joined guest who
+ *   asks over the socket; null disables it.
  */
 class WebChatServer(
     private val context: Context,
@@ -73,7 +70,8 @@ class WebChatServer(
 
     /** Connected browser clients, keyed by their assigned "[web]…" nick. */
     private val wsClients = ConcurrentHashMap<String, io.ktor.websocket.WebSocketSession>()
-    private val nickMutex = Mutex()
+    /** Each browser connection's own traffic key (audit H14), by nick. */
+    private val wsKeys = ConcurrentHashMap<String, ByteArray>()
 
     @Volatile private var engine: io.ktor.server.engine.EmbeddedServer<*, *>? = null
 
@@ -86,6 +84,50 @@ class WebChatServer(
      */
     private val indexHtml: String by lazy {
         context.assets.open("web/index.html").use { it.readBytes().toString(Charsets.UTF_8) }
+    }
+
+    /**
+     * Sent with the page (audit H10). The page's own <meta> policy has to allow
+     * 'unsafe-inline' and cannot forbid framing; this names the exact inline
+     * script and style by hash and adds what a meta tag cannot. The browser
+     * applies both policies, so the stricter one wins. Same as desktop.
+     */
+    private val pageHeaders: Map<String, String> by lazy {
+        fun hashes(tag: String): String =
+            Regex("<$tag>(.*?)</$tag>", RegexOption.DOT_MATCHES_ALL).findAll(indexHtml)
+                .joinToString(" ") { m ->
+                    val d = MessageDigest.getInstance("SHA-256")
+                        .digest(m.groupValues[1].toByteArray(Charsets.UTF_8))
+                    "'sha256-" + java.util.Base64.getEncoder().encodeToString(d) + "'"
+                }
+        mapOf(
+            "Content-Security-Policy" to
+                "default-src 'none'; img-src 'self' blob:; media-src blob:; " +
+                "script-src ${hashes("script")}; style-src ${hashes("style")}; " +
+                "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+            "X-Frame-Options" to "DENY",
+            "X-Content-Type-Options" to "nosniff",
+            "Referrer-Policy" to "no-referrer",
+            "Cache-Control" to "no-store",
+        )
+    }
+
+    @Volatile private var lastRenew = 0L
+
+    /**
+     * Rotate the host's circuits for a joined guest (audit H9). This used to be
+     * POST /api/renew, open to anyone with the onion address and answering with
+     * the exception text; now it is a message on a guest's encrypted socket,
+     * rate-limited for everyone together, and a failure is only "no".
+     */
+    private suspend fun renew(): Boolean {
+        val cb = onRenewCircuit ?: return false
+        val now = android.os.SystemClock.elapsedRealtime()
+        synchronized(this) {
+            if (lastRenew != 0L && now - lastRenew < RENEW_INTERVAL_MS) return false
+            lastRenew = now
+        }
+        return runCatching { cb() }.isSuccess
     }
 
     /** Wordmark the page shows on the join card and in the top bar. */
@@ -105,26 +147,17 @@ class WebChatServer(
                 timeoutMillis = 60_000
             }
             routing {
-                get("/") { call.respondText(indexHtml, ContentType.Text.Html) }
+                get("/") {
+                    // See pageHeaders (audit H10).
+                    pageHeaders.forEach { (k, v) -> call.response.headers.append(k, v) }
+                    call.respondText(indexHtml, ContentType.Text.Html)
+                }
                 get("/logo.png") {
                     // Its own route rather than a data: URI, so it is fetched
                     // once and cached instead of inflating every page load over
                     // a Tor circuit.
                     call.response.headers.append("Cache-Control", "public, max-age=86400")
                     call.respondBytes(logoBytes, ContentType.Image.PNG)
-                }
-                post("/api/renew") {
-                    val renew = onRenewCircuit
-                    if (renew == null) {
-                        call.respondText("Circuit renewal not available", status = HttpStatusCode.ServiceUnavailable)
-                    } else {
-                        val res = runCatching { renew() }
-                        if (res.isSuccess) call.respondText("ok")
-                        else call.respondText(
-                            res.exceptionOrNull()?.message ?: "error",
-                            status = HttpStatusCode.InternalServerError,
-                        )
-                    }
                 }
                 webSocket("/ws") { handleWs() }
             }
@@ -201,12 +234,11 @@ class WebChatServer(
                 when (data["type"]?.jsonPrimitive?.content) {
                     "join" -> {
                         if (nick != null) continue
-                        // Session-password gate before admitting the client.
+                        // Session-password gate before admitting the client,
+                        // through the brake the native path uses too.
+                        val given = data["password_hash"]?.jsonPrimitive?.content ?: ""
                         if (passwordHash.isNotEmpty() &&
-                            !constantTimeEquals(
-                                data["password_hash"]?.jsonPrimitive?.content ?: "",
-                                passwordHash,
-                            )
+                            !chatServer.passwordThrottle.check { constantTimeEquals(given, passwordHash) }
                         ) {
                             sendSecure(Protocol.authFailed())
                             close(CloseReason(CloseReason.Codes.NORMAL, "auth_failed"))
@@ -215,6 +247,11 @@ class WebChatServer(
                         val assigned = makeNick(data["nick"]?.jsonPrimitive?.content ?: "")
                         nick = assigned
                         wsClients[assigned] = this
+                        trafficKey?.let { wsKeys[assigned] = it }
+                        // Tell the page which nick it actually got ("[web]…",
+                        // with a suffix if taken), so it can tell itself apart
+                        // from a native user of the same name.
+                        sendSecure(Protocol.joined(assigned))
 
                         // Current participants, for the newcomer's user list.
                         val users = listOf(hostNick) + chatServer.clientNicks + wsClients.keys
@@ -269,6 +306,13 @@ class WebChatServer(
                             ?.takeIf { it.isNotBlank() }?.take(64) ?: continue
                         chatServer.receiveWebDelete(who, msgId)
                     }
+                    "renew" -> {
+                        nick ?: continue
+                        sendSecure(buildJsonObject {
+                            put("type", "renewed")
+                            put("ok", renew())
+                        })
+                    }
                     "typing" -> {
                         val who = nick ?: continue
                         val state = runCatching { data["state"]!!.jsonPrimitive.boolean }.getOrDefault(false)
@@ -280,6 +324,7 @@ class WebChatServer(
             // browser closed / transport error
         } finally {
             val who = nick
+            if (who != null) wsKeys.remove(who)
             if (who != null && wsClients.remove(who) != null) {
                 // Removed from wsClients first, so the onEvent -> broadcastEvent
                 // fan-out below no longer targets this (now closed) session.
@@ -297,6 +342,9 @@ class WebChatServer(
         private const val MAX_UPLOADS_IN_FLIGHT = 4
         /** base64 of one CHUNK_SIZE block, plus slack for padding. */
         private const val MAX_CHUNK_B64 = Protocol.CHUNK_SIZE * 4 / 3 + 1024
+        /** Between two renewals asked from the page (Tor refuses NEWNYM more
+         *  often than every 10 s). Same as desktop's RENEW_INTERVAL. */
+        private const val RENEW_INTERVAL_MS = 30_000L
     }
 
     /** Running totals for one in-flight upload. */
@@ -367,25 +415,20 @@ class WebChatServer(
 
     private suspend fun broadcastWeb(payload: JsonObject, exclude: String? = null) {
         if (wsClients.isEmpty()) return
-        // Browser clients share one traffic key, so the envelope is built once
-        // and the same ciphertext goes to every one of them.
-        val envelope = try {
-            WebE2E.encrypt(chatServer.webTrafficKey(), payload)
-        } catch (e: Exception) {
-            return
-        }
+        // Each browser has a key of its own, so each gets its own envelope.
         val dead = mutableListOf<String>()
         for ((n, session) in wsClients) {
             if (n == exclude) continue
+            val key = wsKeys[n] ?: continue
             try {
-                session.sendJson(envelope)
+                session.sendJson(WebE2E.encrypt(key, payload))
             } catch (_: ClosedSendChannelException) {
                 dead += n
             } catch (_: Exception) {
                 dead += n
             }
         }
-        dead.forEach { wsClients.remove(it) }
+        dead.forEach { wsClients.remove(it); wsKeys.remove(it) }
     }
 
     private suspend fun io.ktor.websocket.WebSocketSession.sendJson(payload: JsonObject) {
@@ -400,17 +443,11 @@ class WebChatServer(
      * bracket characters are outside the native clients' allowed nick set, so
      * a TCP peer cannot impersonate a web user or vice versa).
      */
-    private suspend fun makeNick(raw: String): String = nickMutex.withLock {
-        val sanitized = raw.filter { it.isLetterOrDigit() || it == '_' || it == '-' }.take(20)
-        val base = "[web]" + sanitized.ifEmpty { "user" }
-        val taken = wsClients.keys + chatServer.clientNicks + hostNick
-        var candidate = base
-        var i = 2
-        while (candidate in taken) {
-            candidate = "${base}_$i"
-            i++
-        }
-        candidate
+    private fun makeNick(raw: String): String {
+        val sanitized = raw.filter { it in ChatServer.NICK_CHARS }.take(20)
+        // One pool with the native clients, including nicks of users who have
+        // left: see ChatServer.claimNick.
+        return chatServer.claimNick("[web]" + sanitized.ifEmpty { "user" })
     }
 
     /** Length-independent comparison so the password check can't be timed. */

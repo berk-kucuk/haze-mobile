@@ -77,7 +77,11 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            // R8: unused code and resources out (audit HM5). Not obfuscated
+            // (see proguard-rules.pro): the source is public anyway, and
+            // renaming is what breaks reflection-driven libraries at runtime.
+            isMinifyEnabled = true
+            isShrinkResources = true
             isDebuggable = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),

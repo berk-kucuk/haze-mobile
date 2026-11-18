@@ -7,6 +7,7 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
 
     <application
@@ -31,10 +32,21 @@
             </intent-filter>
         </activity>
 
+        <!--
+          specialUse on Android 14+: a dataSync service is limited to 6 hours a
+          day from Android 15 on, and a hosted chat can run longer. dataSync
+          stays for Android 10–13, where specialUse does not exist.
+          (extractNativeLibs above is needed: the tor binary ships as a native
+          library and must be executed from nativeLibraryDir.)
+        -->
         <service
             android:name=".service.ConnectionService"
             android:exported="false"
-            android:foregroundServiceType="dataSync" />
+            android:foregroundServiceType="dataSync|specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Keeps live peer-to-peer chat connections over Tor open while the app is in the background; the user starts and ends each session." />
+        </service>
 
         <provider
             android:name="androidx.core.content.FileProvider"

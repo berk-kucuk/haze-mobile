@@ -1874,7 +1874,9 @@ private fun InputIcon(icon: ImageVector, enabled: Boolean, tintRed: Boolean = fa
 }
 
 private fun createImageUri(context: android.content.Context): android.net.Uri {
-    val f = java.io.File(context.cacheDir, "capture_${System.currentTimeMillis()}.jpg")
+    // Only this directory is shared through the FileProvider (file_paths.xml).
+    val dir = java.io.File(context.cacheDir, "captures").apply { mkdirs() }
+    val f = java.io.File(dir, "capture_${System.currentTimeMillis()}.jpg")
     return androidx.core.content.FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", f)
 }
 

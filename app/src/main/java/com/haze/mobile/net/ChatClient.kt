@@ -1,6 +1,6 @@
 package com.haze.mobile.net
 
-import com.haze.mobile.crypto.PasswordHash
+import com.haze.mobile.crypto.SessionAuth
 import com.haze.mobile.crypto.SessionCrypto
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -46,6 +46,8 @@ class ChatClient(
 
     @Volatile private var socket: Socket? = null
     @Volatile private var connected = false
+    // v2 key, derived on the first challenge and kept for reconnects.
+    @Volatile private var authKey: ByteArray? = null
 
     fun start() {
         scope.launch {
@@ -64,11 +66,24 @@ class ChatClient(
         val out = s.getOutputStream()
         val inp = s.getInputStream()
 
-        // Handshake: send hello, receive welcome (or auth_failed).
-        val hello = Protocol.hello(crypto.publicKeyB64, nick, PasswordHash.hash(sessionPassword))
-        Framing.writeMessage(out, encode(hello))
+        // Handshake: send hello, answer a challenge if the session has a
+        // password, receive welcome (or auth_failed).
+        Framing.writeMessage(out, encode(Protocol.hello(crypto.publicKeyB64, nick)))
 
-        val response = decode(Framing.readMessage(inp))
+        var response = decode(Framing.readMessage(inp))
+        if (response["type"]?.jsonPrimitive?.content == "challenge") {
+            if (sessionPassword.isEmpty()) {
+                emit("auth_failed")
+                runCatching { s.close() }
+                return
+            }
+            // Bound to the address WE dialled: an answer given to a lookalike
+            // onion opens nothing at the real one.
+            val key = authKey ?: SessionAuth.authKey(sessionPassword, onionHost).also { authKey = it }
+            val proof = SessionAuth.proof(key, response.str("nonce"), crypto.publicKeyB64)
+            Framing.writeMessage(out, encode(Protocol.auth(proof)))
+            response = decode(Framing.readMessage(inp))
+        }
         when (response["type"]?.jsonPrimitive?.content) {
             "auth_failed" -> {
                 emit("auth_failed")

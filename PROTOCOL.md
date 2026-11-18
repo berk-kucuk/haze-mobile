@@ -31,19 +31,32 @@ Any change here must be applied in lock-step on both sides.
 | AEAD | ChaCha20-Poly1305 (IETF), **12-byte** random nonce, **no AAD**, 16-byte tag appended to ciphertext |
 | Nonce/ciphertext encoding | Base64 (standard, no wrap) |
 
-## Session-password hash
+## Session-password proof (auth v2)
 ```
-password_hash = hex( SHA256( "haze-session-v1:" + utf8(password) ) )
+onion = "<56 chars>.onion", lowercase — the address the CLIENT dialled
+key   = PBKDF2-HMAC-SHA256( utf8(password), "haze-auth-v2:" + onion, 200000, 32 bytes )
+proof = hex( HMAC-SHA256( key, "haze-auth-v2|" + challenge + "|" + client_public_key_b64 ) )
 ```
-Empty password → empty string (session is unprotected).
+Nothing sent opens the session anywhere else: the challenge is fresh per
+connection and the key is bound to the onion, so an answer given to a
+lookalike address is worthless at the real one.
+
+Legacy (v1, still accepted by hosts from older clients and from the browser
+page): `password_hash = hex( SHA256( "haze-session-v1:" + utf8(password) ) )`.
+That digest is itself the credential, so current clients never send it.
 
 ---
 
 ## Handshake (client → host)
 1. **C→S** `hello` (unencrypted frame):
    ```json
-   { "type": "hello", "public_key": "<b64>", "nick": "<str>", "password_hash": "<hex|''>" }
+   { "type": "hello", "public_key": "<b64>", "nick": "<str>", "auth": 2 }
    ```
+   (v1 clients send `"password_hash": "<hex|''>"` instead of `"auth"`.)
+1b. Password-protected session and `auth: 2` only:
+   **S→C** `{ "type": "challenge", "nonce": "<b64 of 32 random bytes>" }`,
+   **C→S** `{ "type": "auth", "proof": "<hex>" }` (see above). A client with
+   no password treats a challenge as `auth_failed`.
 2. **S→C** one of:
    - `{ "type": "auth_failed" }` → wrong password; host closes the connection.
    - `{ "type": "welcome", "public_key": "<host b64>", "nonce": "<b64>", "ciphertext": "<b64>" }`

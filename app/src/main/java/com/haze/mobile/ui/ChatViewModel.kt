@@ -53,6 +53,8 @@ data class ChatMessage(
 
 /** Reassembly buffer for an incoming file transfer. */
 private class FileBuffer(
+    /** The sender: chunks and the end are accepted from this nick only. */
+    val nick: String,
     val filename: String,
     val mime: String,
     val totalSize: Int,
@@ -120,6 +122,8 @@ private class SessionState(
     var error: String? = null
     var messages: List<ChatMessage> = emptyList()
     var participants: List<String> = emptyList()
+    /** Join mode: the host's nick, first in the userlist sent on joining. Only its panic ends the session. */
+    var hostNick: String? = null
     var typingUsers: List<String> = emptyList()
     var client: ChatClient? = null
     var server: ChatServer? = null
@@ -394,6 +398,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
                 setConnectProgress(s, "Publishing onion service…")
                 val onion = TorManager.startHiddenService(localPort, httpPort)
+                srv.setOnionAddress(onion)
                 s.hostOnion = onion; s.connecting = false; s.connected = true; s.status = "Hosting"
                 // Handshake done → enter the chat (or update the tab if not active).
                 if (s.id == activeId) { _ui.update { it.copy(addingSession = false) }; rebuildUi(Screen.Chat) } else touch(s)
@@ -625,7 +630,21 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
     // ── Event handling (per-session) ─────────────────────────────────────
 
+    /**
+     * Every event a peer sends ends up here, on the connection's own read
+     * loop. An exception escaping would end that loop — one malformed frame
+     * from anyone in the room (bad base64 in a file chunk did it) would
+     * disconnect this client — so a broken event is dropped instead.
+     */
     private fun handleEvent(sid: String, ev: JsonObject) {
+        try {
+            handleEventUnchecked(sid, ev)
+        } catch (e: Exception) {
+            android.util.Log.w("Haze", "dropped malformed ${ev["type"]} event", e)
+        }
+    }
+
+    private fun handleEventUnchecked(sid: String, ev: JsonObject) {
         val s = sessions[sid] ?: return
         // Mirror every event to Tor Browser clients so they see the same stream
         // native clients do (matches desktop's _NetBridge). Runs before the
@@ -666,6 +685,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             }
             "userlist" -> {
                 s.participants = ev["users"]?.jsonArray?.map { it.jsonPrimitive.content } ?: emptyList()
+                if (!s.isHost && s.hostNick == null) s.hostNick = s.participants.firstOrNull()
             }
             "join" -> {
                 val n = ev["nick"]?.jsonPrimitive?.content ?: return
@@ -699,7 +719,9 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 if (disapSecs > 0 && msgId != null) {
                     viewModelScope.launch {
                         kotlinx.coroutines.delay(disapSecs * 1000L)
-                        s.server?.sendDelete(msgId) ?: s.client?.sendDelete(msgId)
+                        // Every client removes it locally; only its author also
+                        // tells the others (others' deletes are refused anyway).
+                        if (n == s.nick) s.server?.sendDelete(msgId) ?: s.client?.sendDelete(msgId)
                         s.messages = s.messages.filterNot { it.msgId == msgId }
                         touch(s)
                     }
@@ -736,8 +758,14 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 val mime = ev["mime"]?.jsonPrimitive?.content ?: "application/octet-stream"
                 val totalSize = ev["total_size"]?.jsonPrimitive?.intOrNull ?: 0
                 val totalChunks = ev["total_chunks"]?.jsonPrimitive?.intOrNull ?: 0
-                if (totalSize > MAX_FILE_BYTES || totalChunks > MAX_FILE_CHUNKS) return
-                s.fileBuffers[fileId] = FileBuffer(filename, mime, totalSize, totalChunks)
+                if (totalSize !in 0..MAX_FILE_BYTES || totalChunks !in 1..MAX_FILE_CHUNKS) return
+                // The first sender keeps a file_id: a second file_start with the
+                // same id would otherwise take over someone's transfer in flight.
+                if (s.fileBuffers.containsKey(fileId)) return
+                // Each buffer may grow to MAX_FILE_BYTES; without a cap a peer
+                // could open transfers until the phone runs out of memory.
+                if (s.fileBuffers.size >= MAX_INFLIGHT_TRANSFERS) return
+                s.fileBuffers[fileId] = FileBuffer(n, filename, mime, totalSize, totalChunks)
                 s.typingUsers = s.typingUsers.filterNot { it == n }
                 s.messages = s.messages + ChatMessage(
                     n, "", isMe = n == s.nick, isFile = true, fileId = fileId,
@@ -755,9 +783,23 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 val idx = ev["chunk_index"]?.jsonPrimitive?.intOrNull ?: return
                 val dataB64 = ev["data"]?.jsonPrimitive?.content ?: return
                 val buf = s.fileBuffers[fileId] ?: return
+                // file_ids are visible to everyone: only the transfer's own
+                // sender may add to it, or anyone could splice content into
+                // someone else's file (first chunk at an index wins).
+                if (ev["nick"]?.jsonPrimitive?.content != buf.nick) return
                 if (idx < 0 || idx >= buf.chunks.size) return
                 if (buf.chunks[idx] == null) {
-                    val bytes = android.util.Base64.decode(dataB64, android.util.Base64.DEFAULT)
+                    val bytes = try {
+                        android.util.Base64.decode(dataB64, android.util.Base64.DEFAULT)
+                    } catch (_: IllegalArgumentException) {
+                        return
+                    }
+                    // Bound the total, not just each chunk: the header's size
+                    // is the sender's word, the bytes are what costs memory.
+                    if (buf.receivedBytes + bytes.size > MAX_FILE_BYTES) {
+                        s.fileBuffers.remove(fileId)
+                        return
+                    }
                     buf.chunks[idx] = bytes
                     buf.receivedBytes += bytes.size
                 }
@@ -765,7 +807,12 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             }
             "file_end" -> {
                 val fileId = ev["file_id"]?.jsonPrimitive?.content ?: return
-                val buf = s.fileBuffers.remove(fileId) ?: return
+                val buf = s.fileBuffers[fileId] ?: return
+                // Only the sender may finish (or, finishing early, truncate) it.
+                if (ev["nick"]?.jsonPrimitive?.content != buf.nick) return
+                s.fileBuffers.remove(fileId)
+                // A missing chunk would silently become a shorter, different file.
+                if (buf.chunks.any { it == null }) return
                 val assembled = java.io.ByteArrayOutputStream().use { bos ->
                     buf.chunks.forEach { c -> if (c != null) bos.write(c) }
                     bos.toByteArray()
@@ -776,11 +823,12 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 val n = ev["nick"]?.jsonPrimitive?.content ?: "?"
                 if (n == s.nick) {
                     // I pressed panic — handled by panic().
-                } else if (s.isHost) {
-                    // A client panicked — session continues.
+                } else if (s.isHost || n != s.hostNick) {
+                    // A guest panicked — that guest is gone, the session goes on.
+                    // (Older hosts still relay a guest's panic to everyone.)
                     s.messages = s.messages + ChatMessage("", "⚠ $n pressed panic and left", isSystem = true)
                 } else {
-                    // Host or another client panicked — ask before wiping,
+                    // The host panicked — ask before wiping,
                     // matching desktop's _show_panic_dialog rather than
                     // force-disconnecting the user with no choice.
                     s.messages = s.messages + ChatMessage("", "⚠ Session ended.", isSystem = true)
@@ -860,6 +908,15 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         val settings = _ui.value.settings
         if (com.haze.mobile.storage.VaultLock.checkDecoy(password, settings.vaultDecoyHash)) {
             viewModelScope.launch(Dispatchers.IO) {
+                // The decoy's own password is in hand: re-store a fixed-salt
+                // decoy hash with a salt of its own (nothing shows on screen).
+                if (com.haze.mobile.storage.VaultLock.isLegacyHash(settings.vaultDecoyHash)) {
+                    val upgraded = settings.copy(
+                        vaultDecoyHash = com.haze.mobile.storage.VaultLock.makeDecoyHash(password)
+                    )
+                    com.haze.mobile.storage.SettingsStore.save(getApplication(), upgraded)
+                    _ui.update { it.copy(settings = upgraded) }
+                }
                 com.haze.mobile.storage.VaultStore.listSessions(getApplication()).forEach {
                     com.haze.mobile.storage.VaultStore.deleteSession(it.path)
                 }
@@ -871,11 +928,10 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         }
         if (com.haze.mobile.storage.VaultLock.checkLock(password, settings.vaultLockHash)) {
             viewModelScope.launch(Dispatchers.IO) {
-                // Now that the password is in hand, re-store a PBKDF2-era hash
-                // with scrypt. The password itself is unchanged; only the stored
-                // digest gets harder to attack offline. The decoy hash can't be
-                // upgraded here — that would take the decoy password, which by
-                // definition is not the one just entered.
+                // Now that the password is in hand, re-store a fixed-salt hash
+                // as salted scrypt. The password itself is unchanged; only the
+                // stored digest gets harder to attack offline. (The decoy hash
+                // is upgraded when the decoy password is used, above.)
                 if (com.haze.mobile.storage.VaultLock.isLegacyHash(settings.vaultLockHash)) {
                     val upgraded = settings.copy(
                         vaultLockHash = com.haze.mobile.storage.VaultLock.makeLockHash(password)
@@ -996,5 +1052,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     companion object {
         private const val MAX_FILE_BYTES = 100 * 1024 * 1024
         private const val MAX_FILE_CHUNKS = 512
+        /** Transfers being reassembled at once (desktop: MAX_INFLIGHT_TRANSFERS). */
+        private const val MAX_INFLIGHT_TRANSFERS = 16
     }
 }

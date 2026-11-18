@@ -22,11 +22,18 @@ object Protocol {
     const val MAX_FILE_BYTES = 100 * 1024 * 1024
     const val MAX_FILE_CHUNKS = 512
 
-    fun hello(publicKeyB64: String, nick: String, passwordHash: String): JsonObject = buildJsonObject {
+    /** Announces auth v2; the password is proven later, per challenge
+     *  (crypto/SessionAuth.kt) — no reusable digest in the hello any more. */
+    fun hello(publicKeyB64: String, nick: String): JsonObject = buildJsonObject {
         put("type", "hello")
         put("public_key", publicKeyB64)
         put("nick", nick)
-        put("password_hash", passwordHash)
+        put("auth", com.haze.mobile.crypto.SessionAuth.VERSION)
+    }
+
+    fun auth(proof: String): JsonObject = buildJsonObject {
+        put("type", "auth")
+        put("proof", proof)
     }
 
     fun chat(
@@ -97,6 +104,11 @@ object Protocol {
         put("ciphertext", ctB64)
     }
 
+    fun challenge(nonceB64: String): JsonObject = buildJsonObject {
+        put("type", "challenge")
+        put("nonce", nonceB64)
+    }
+
     fun authFailed(): JsonObject = buildJsonObject {
         put("type", "auth_failed")
     }
@@ -108,6 +120,12 @@ object Protocol {
 
     fun join(nick: String): JsonObject = buildJsonObject {
         put("type", "join")
+        put("nick", nick)
+    }
+
+    /** To a browser client only: the nick the host actually gave it. */
+    fun joined(nick: String): JsonObject = buildJsonObject {
+        put("type", "joined")
         put("nick", nick)
     }
 
