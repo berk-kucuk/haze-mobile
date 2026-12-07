@@ -12,3 +12,10 @@ local.properties
 haze-release.keystore
 gradle.properties
 /tmp/haze_keystore_pass.txt
+
+# Kotlin daemon logs
+.kotlin/
+*.log
+
+# --- Build artifacts, caches and local files ---
+.env
