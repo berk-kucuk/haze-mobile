@@ -12,6 +12,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -32,7 +33,7 @@ import java.util.UUID
  */
 class ChatClient(
     onionHost: String,
-    private val nick: String,
+    @Volatile private var nick: String,
     private val sessionPassword: String,
     private val socksHost: String,
     private val socksPort: Int,
@@ -99,8 +100,11 @@ class ChatClient(
             response.str("nonce"),
             response.str("ciphertext"),
         )
+        // The host gives out a different nick when ours is taken, and stamps our
+        // messages with that one. Older hosts do not say so.
+        assignedNick(response)?.let { nick = it }
         connected = true
-        emit("connected")
+        onEvent(buildJsonObject { put("type", "connected"); put("nick", nick) })
         startHeartbeat()
 
         // Read loop — decrypt every encrypted frame and surface the inner payload.
@@ -222,5 +226,10 @@ class ChatClient(
         private const val CONNECT_TIMEOUT_MS = 120_000
         /** Keepalive cadence — comfortably below the host's idle read timeout. */
         private const val PING_INTERVAL_MS = 30_000L
+
+        /** The nick a host's welcome says we got, if it says so sensibly. */
+        internal fun assignedNick(welcome: JsonObject): String? =
+            (welcome["nick"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+                ?.takeIf { it.length in 1..Protocol.MAX_NICK_CHARS }
     }
 }

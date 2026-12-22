@@ -18,4 +18,5 @@ gradle.properties
 *.log
 
 # --- Build artifacts, caches and local files ---
+/dist/
 .env

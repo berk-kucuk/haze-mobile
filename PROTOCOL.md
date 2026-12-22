@@ -59,7 +59,7 @@ That digest is itself the credential, so current clients never send it.
    no password treats a challenge as `auth_failed`.
 2. **S→C** one of:
    - `{ "type": "auth_failed" }` → wrong password; host closes the connection.
-   - `{ "type": "welcome", "public_key": "<host b64>", "nonce": "<b64>", "ciphertext": "<b64>" }`
+   - `{ "type": "welcome", "public_key": "<host b64>", "nonce": "<b64>", "ciphertext": "<b64>", "nick": "<the nick you got>" }`
      - `ciphertext` = the 32-byte session key, ChaCha20-Poly1305-wrapped with
        `HKDF(ECDH(client_priv, host_pub))`.
 3. Client derives the same wrap key via `ECDH(client_priv, host_pub)` and

@@ -4,10 +4,14 @@ import android.content.Context
 import com.haze.mobile.crypto.PasswordHash
 import com.haze.mobile.crypto.WebE2E
 import io.ktor.http.ContentType
+import io.ktor.http.HttpStatusCode
+import io.ktor.server.application.ApplicationCallPipeline
+import io.ktor.server.application.call
 import io.ktor.server.application.install
 import io.ktor.server.cio.CIO
 import io.ktor.server.engine.embeddedServer
 import io.ktor.server.request.uri
+import io.ktor.server.response.respond
 import io.ktor.server.response.respondBytes
 import io.ktor.server.response.respondText
 import io.ktor.server.routing.get
@@ -15,21 +19,19 @@ import io.ktor.server.routing.routing
 import io.ktor.server.websocket.WebSockets
 import io.ktor.server.websocket.webSocket
 import io.ktor.websocket.CloseReason
+import io.ktor.websocket.DefaultWebSocketSession
 import io.ktor.websocket.Frame
+import io.ktor.websocket.WebSocketSession
 import io.ktor.websocket.close
 import io.ktor.websocket.readText
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.channels.ClosedSendChannelException
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.put
-import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonPrimitive
 import java.security.MessageDigest
-import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -53,11 +55,12 @@ import java.util.concurrent.ConcurrentHashMap
  * An installed client runs code the host cannot change. Hence the feature stays
  * opt-in per `SettingsStore.allowWebAccess`.
  *
+ * @param readAsset reads a file of the app's assets/ directory.
  * @param onRenewCircuit rotate Tor circuits (NEWNYM) for a joined guest who
  *   asks over the socket; null disables it.
  */
 class WebChatServer(
-    private val context: Context,
+    private val readAsset: (String) -> ByteArray,
     private val hostNick: String,
     private val httpPort: Int,
     private val chatServer: ChatServer,
@@ -65,13 +68,30 @@ class WebChatServer(
     sessionPassword: String = "",
     private val onRenewCircuit: (suspend () -> Unit)? = null,
 ) {
+    constructor(
+        context: Context,
+        hostNick: String,
+        httpPort: Int,
+        chatServer: ChatServer,
+        onEvent: (JsonObject) -> Unit,
+        sessionPassword: String = "",
+        onRenewCircuit: (suspend () -> Unit)? = null,
+    ) : this(
+        { name -> context.assets.open(name).use { it.readBytes() } },
+        hostNick, httpPort, chatServer, onEvent, sessionPassword, onRenewCircuit,
+    )
+
     private val passwordHash = PasswordHash.hash(sessionPassword)
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
-    /** Connected browser clients, keyed by their assigned "[web]…" nick. */
-    private val wsClients = ConcurrentHashMap<String, io.ktor.websocket.WebSocketSession>()
-    /** Each browser connection's own traffic key (audit H14), by nick. */
-    private val wsKeys = ConcurrentHashMap<String, ByteArray>()
+    private class Guest(val session: WebSocketSession, val outbox: Outbox)
+
+    /** Joined browser clients, keyed by their assigned "[web]…" nick. */
+    private val wsClients = ConcurrentHashMap<String, Guest>()
+
+    init {
+        chatServer.web = this
+    }
 
     @Volatile private var engine: io.ktor.server.engine.EmbeddedServer<*, *>? = null
 
@@ -83,7 +103,7 @@ class WebChatServer(
      * happens to be hosting.
      */
     private val indexHtml: String by lazy {
-        context.assets.open("web/index.html").use { it.readBytes().toString(Charsets.UTF_8) }
+        readAsset("web/index.html").toString(Charsets.UTF_8)
     }
 
     /**
@@ -132,7 +152,7 @@ class WebChatServer(
 
     /** Wordmark the page shows on the join card and in the top bar. */
     private val logoBytes: ByteArray by lazy {
-        context.assets.open("web/logo.png").use { it.readBytes() }
+        readAsset("web/logo.png")
     }
 
     // ── Lifecycle ────────────────────────────────────────────────────────
@@ -145,6 +165,18 @@ class WebChatServer(
                 // Keeps idle browser sockets (and their Tor circuit) alive.
                 pingPeriodMillis = 30_000
                 timeoutMillis = 60_000
+                // As for a native frame; the page's largest is a file chunk.
+                maxFrameSize = Framing.MAX_SIZE.toLong()
+            }
+            // Refuse requests that were not made for this onion address. The
+            // server also listens on localhost, where any page open on the same
+            // phone can reach it: without this check such a page could join.
+            intercept(ApplicationCallPipeline.Plugins) {
+                val headers = call.request.headers
+                if (!isOurs(headers["Host"], headers["Origin"])) {
+                    call.respond(HttpStatusCode.Forbidden)
+                    finish()
+                }
             }
             routing {
                 get("/") {
@@ -167,8 +199,9 @@ class WebChatServer(
     }
 
     fun stop() {
-        wsClients.values.forEach { runCatching { it.cancel() } }
+        val guests = wsClients.values.toList()
         wsClients.clear()
+        guests.forEach { it.outbox.close(); runCatching { it.session.cancel() } }
         runCatching { engine?.stop(0, 0) }
         engine = null
     }
@@ -181,8 +214,8 @@ class WebChatServer(
         // only frame accepted is "hello"; afterwards every frame in both
         // directions is an "encrypted" envelope.
         var trafficKey: ByteArray? = null
-        // file_id → running totals for this connection's in-flight uploads.
-        val uploads = HashMap<String, Upload>()
+        var uploads: UploadGate? = null
+        var outbox: Outbox? = null
 
         suspend fun sendSecure(payload: JsonObject) {
             val key = trafficKey ?: return
@@ -237,86 +270,50 @@ class WebChatServer(
                         // Session-password gate before admitting the client,
                         // through the brake the native path uses too.
                         val given = data["password_hash"]?.jsonPrimitive?.content ?: ""
-                        if (passwordHash.isNotEmpty() &&
-                            !chatServer.passwordThrottle.check { constantTimeEquals(given, passwordHash) }
-                        ) {
+                        val ok = try {
+                            passwordHash.isEmpty() ||
+                                chatServer.passwordThrottle.check { constantTimeEquals(given, passwordHash) }
+                        } catch (_: ThrottleBusy) {
+                            close(CloseReason(CloseReason.Codes.TRY_AGAIN_LATER, "busy"))
+                            return
+                        }
+                        if (!ok) {
                             sendSecure(Protocol.authFailed())
                             close(CloseReason(CloseReason.Codes.NORMAL, "auth_failed"))
                             return
                         }
                         val assigned = makeNick(data["nick"]?.jsonPrimitive?.content ?: "")
-                        nick = assigned
-                        wsClients[assigned] = this
-                        trafficKey?.let { wsKeys[assigned] = it }
-                        // Tell the page which nick it actually got ("[web]…",
-                        // with a suffix if taken), so it can tell itself apart
-                        // from a native user of the same name.
-                        sendSecure(Protocol.joined(assigned))
-
-                        // Current participants, for the newcomer's user list.
-                        val users = listOf(hostNick) + chatServer.clientNicks + wsClients.keys
-                        sendSecure(Protocol.userlist(users.distinct()))
-
-                        // Announce to the host UI and native clients. Browser
-                        // clients are reached through onEvent -> broadcastEvent
-                        // (the host wires that up), so deliberately no direct
-                        // broadcastWeb here — doing both would deliver join
-                        // twice to every other browser.
+                        val box = chatServer.newOutbox({ hangUp() }) { sendSecure(it) }
+                        // The host hears of it first, so that no leave can overtake it.
                         val joinEv = Protocol.join(assigned)
                         onEvent(joinEv)
-                        chatServer.relayToClients(joinEv)
+                        nick = assigned
+                        outbox = box
+                        uploads = UploadGate(assigned)
+                        synchronized(chatServer.membership) {
+                            // Tell the page which nick it actually got ("[web]…",
+                            // with a suffix if taken), so it can tell itself apart
+                            // from a native user of the same name.
+                            box.put(Protocol.joined(assigned))
+                            // Current participants, for the newcomer's user list.
+                            box.put(Protocol.userlist(chatServer.roster() + assigned))
+                            wsClients[assigned] = Guest(this, box)
+                            chatServer.broadcast(joinEv, exclude = assigned)
+                        }
                     }
-                    "chat" -> {
+                    // The nick is stamped by these two, so a browser can speak
+                    // for nobody else — exactly as for a native client.
+                    "chat", "typing", "edit", "delete" -> {
                         val who = nick ?: continue
-                        val content = (data["content"]?.jsonPrimitive?.content ?: "").take(4000)
-                        val msgId = data["msg_id"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
-                            ?: UUID.randomUUID().toString()
-                        // Reply metadata is quoted back to the whole room, so it
-                        // is length-capped like the body. Every client renders
-                        // both as text only.
-                        val replyNick = data["reply_to_nick"]?.jsonPrimitive?.content
-                            ?.takeIf { it.isNotBlank() }?.take(20)
-                        val replyContent = data["reply_to_content"]?.jsonPrimitive?.content
-                            ?.takeIf { it.isNotBlank() }?.take(200)
-                        chatServer.receiveWebChat(who, content, msgId, replyNick, replyContent)
+                        cleanGuestEvent(who, data, MAX_WEB_CHAT_CHARS)?.let { chatServer.relay(it) }
                     }
-                    "file_start", "file_chunk", "file_end" -> {
-                        val who = nick ?: continue
-                        handleWebFile(
-                            who, data["type"]!!.jsonPrimitive.content, data, uploads,
-                        )
-                    }
-                    "edit" -> {
-                        // Offered by the browser UI only on the guest's own
-                        // messages; the nick is stamped here either way, exactly
-                        // as it is for a native client's edit.
-                        val who = nick ?: continue
-                        val msgId = data["msg_id"]?.jsonPrimitive?.content
-                            ?.takeIf { it.isNotBlank() }?.take(64) ?: continue
-                        val content = (data["content"]?.jsonPrimitive?.content ?: "").take(4000)
-                        if (content.isNotEmpty()) chatServer.receiveWebEdit(who, msgId, content)
-                    }
-                    "delete" -> {
-                        // The browser UI only offers this on the guest's own
-                        // messages. The event is stamped with the authenticated
-                        // nick here, exactly as a native client's delete is, so
-                        // a web guest gains nothing a native peer lacks.
-                        val who = nick ?: continue
-                        val msgId = data["msg_id"]?.jsonPrimitive?.content
-                            ?.takeIf { it.isNotBlank() }?.take(64) ?: continue
-                        chatServer.receiveWebDelete(who, msgId)
-                    }
+                    "file_start", "file_chunk", "file_end" ->
+                        uploads?.accept(data)?.let { chatServer.relay(it) }
                     "renew" -> {
-                        nick ?: continue
-                        sendSecure(buildJsonObject {
+                        outbox?.put(buildJsonObject {
                             put("type", "renewed")
                             put("ok", renew())
                         })
-                    }
-                    "typing" -> {
-                        val who = nick ?: continue
-                        val state = runCatching { data["state"]!!.jsonPrimitive.boolean }.getOrDefault(false)
-                        chatServer.receiveWebTyping(who, state)
                     }
                 }
             }
@@ -324,114 +321,66 @@ class WebChatServer(
             // browser closed / transport error
         } finally {
             val who = nick
-            if (who != null) wsKeys.remove(who)
-            if (who != null && wsClients.remove(who) != null) {
-                // Removed from wsClients first, so the onEvent -> broadcastEvent
-                // fan-out below no longer targets this (now closed) session.
+            if (who != null) {
                 val leaveEv = Protocol.leave(who)
-                onEvent(leaveEv)
-                runCatching { chatServer.relayToClients(leaveEv) }
+                val left = synchronized(chatServer.membership) {
+                    wsClients.remove(who)?.also {
+                        it.outbox.close()
+                        chatServer.broadcast(leaveEv)
+                    }
+                }
+                if (left != null) onEvent(leaveEv)
             }
         }
     }
 
-    // ── Uploads from browser clients ─────────────────────────────────────
+    /** End a guest's connection; its read loop then announces the leave. */
+    private suspend fun WebSocketSession.hangUp() {
+        withTimeoutOrNull(ChatServer.KICK_TIMEOUT_MS) {
+            close(CloseReason(CloseReason.Codes.NORMAL, ""))
+            // Let the browser's side of the goodbye arrive.
+            (this@hangUp as? DefaultWebSocketSession)?.closeReason?.await()
+        }
+        cancel()                                  // a peer that ignores goodbyes
+    }
+
+    /**
+     * Host names the address the browser dialled, and Origin the page that
+     * opened the WebSocket; a script can forge neither. Subdomains count as
+     * ours, Tor routes them here as well. Before the onion address is known
+     * nobody can have come through it, so everything is refused.
+     */
+    private fun isOurs(hostHeader: String?, origin: String?): Boolean {
+        val onion = chatServer.onionId
+        val host = hostname("http://" + (hostHeader ?: ""))
+        if (onion.isEmpty() || (host != onion && !host.endsWith(".$onion"))) return false
+        return origin == null || hostname(origin) == host
+    }
+
+    private fun hostname(url: String): String =
+        runCatching { java.net.URI(url).host }.getOrNull()?.lowercase() ?: ""
 
     companion object {
-        /** Concurrent uploads one browser may have open. */
-        private const val MAX_UPLOADS_IN_FLIGHT = 4
-        /** base64 of one CHUNK_SIZE block, plus slack for padding. */
-        private const val MAX_CHUNK_B64 = Protocol.CHUNK_SIZE * 4 / 3 + 1024
+        private const val MAX_WEB_CHAT_CHARS = 4000
         /** Between two renewals asked from the page (Tor refuses NEWNYM more
          *  often than every 10 s). Same as desktop's RENEW_INTERVAL. */
         private const val RENEW_INTERVAL_MS = 30_000L
     }
 
-    /** Running totals for one in-flight upload. */
-    private class Upload(val chunks: Int) {
-        var bytes: Long = 0
-        val seen = HashSet<Int>()
+    // ── Called by ChatServer ─────────────────────────────────────────────
+
+    internal fun outboxes(): List<Pair<String, Outbox>> = wsClients.map { (nick, g) -> nick to g.outbox }
+
+    internal fun nicks(): List<String> = wsClients.keys.toList()
+
+    internal suspend fun kick(nick: String) {
+        val guest = wsClients[nick] ?: return
+        guest.outbox.put(Protocol.kicked())
+        guest.outbox.finish(ChatServer.KICK_TIMEOUT_MS)
+        guest.session.hangUp()
     }
 
-    /**
-     * Validate and relay one file frame from a browser.
-     *
-     * Every limit is counted from what actually arrives rather than trusted
-     * from the sender's header — a declared one-chunk file must not be able to
-     * be followed by unlimited chunks.
-     */
-    private suspend fun handleWebFile(
-        nick: String,
-        type: String,
-        data: JsonObject,
-        uploads: HashMap<String, Upload>,
-    ) {
-        val fileId = data["file_id"]?.jsonPrimitive?.content?.take(64)?.takeIf { it.isNotBlank() }
-            ?: return
-
-        if (type == "file_start") {
-            if (uploads.size >= MAX_UPLOADS_IN_FLIGHT) return
-            val totalSize = data["total_size"]?.jsonPrimitive?.intOrNull ?: return
-            val totalChunks = data["total_chunks"]?.jsonPrimitive?.intOrNull ?: return
-            if (totalChunks !in 1..Protocol.MAX_FILE_CHUNKS) return
-            if (totalSize !in 1..Protocol.MAX_FILE_BYTES) return
-            // The filename is displayed and offered as a download by every
-            // client; strip anything that could escape a directory when saved.
-            val filename = (data["filename"]?.jsonPrimitive?.content ?: "file")
-                .take(120).replace('\\', '/').substringAfterLast('/').trim().ifEmpty { "file" }
-            val mime = (data["mime"]?.jsonPrimitive?.content ?: "application/octet-stream").take(100)
-            uploads[fileId] = Upload(totalChunks)
-            chatServer.receiveWebFile(
-                Protocol.fileStart(nick, fileId, filename, mime, totalSize, totalChunks)
-            )
-            return
-        }
-
-        val upload = uploads[fileId] ?: return
-
-        if (type == "file_chunk") {
-            val index = data["chunk_index"]?.jsonPrimitive?.intOrNull ?: return
-            if (index < 0 || index >= upload.chunks || !upload.seen.add(index)) return
-            val chunk = data["data"]?.jsonPrimitive?.content ?: return
-            if (chunk.length > MAX_CHUNK_B64) { uploads.remove(fileId); return }
-            upload.bytes += chunk.length * 3L / 4L
-            if (upload.bytes > Protocol.MAX_FILE_BYTES) { uploads.remove(fileId); return }
-            chatServer.receiveWebFile(Protocol.fileChunk(nick, fileId, index, chunk))
-            return
-        }
-
-        uploads.remove(fileId)
-        chatServer.receiveWebFile(Protocol.fileEnd(nick, fileId))
-    }
-
-    // ── Broadcasting ─────────────────────────────────────────────────────
-
-    /**
-     * Forward an event that originated on the host/TCP side to every browser
-     * client. Called for each event the host UI sees, mirroring desktop's
-     * _NetBridge, so browsers observe the same stream native clients do.
-     */
-    suspend fun broadcastEvent(payload: JsonObject) = broadcastWeb(payload)
-
-    private suspend fun broadcastWeb(payload: JsonObject, exclude: String? = null) {
-        if (wsClients.isEmpty()) return
-        // Each browser has a key of its own, so each gets its own envelope.
-        val dead = mutableListOf<String>()
-        for ((n, session) in wsClients) {
-            if (n == exclude) continue
-            val key = wsKeys[n] ?: continue
-            try {
-                session.sendJson(WebE2E.encrypt(key, payload))
-            } catch (_: ClosedSendChannelException) {
-                dead += n
-            } catch (_: Exception) {
-                dead += n
-            }
-        }
-        dead.forEach { wsClients.remove(it); wsKeys.remove(it) }
-    }
-
-    private suspend fun io.ktor.websocket.WebSocketSession.sendJson(payload: JsonObject) {
+    private suspend fun WebSocketSession.sendJson(payload: JsonObject) {
         send(Frame.Text(json.encodeToString(JsonObject.serializer(), payload)))
     }
 

@@ -1,13 +1,16 @@
 package com.haze.mobile.net
 
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Who may join and under which name — the Kotlin side of desktop's
@@ -51,7 +54,16 @@ class SessionRulesTest {
         assertTrue(ChatServer.NICK_CHARS.all { it.code < 128 })
     }
 
-    // ── the password brake: serial, slowing, never a lock-out (HM2) ──────────
+    @Test
+    fun theWelcomeSaysWhichNickItGave() {
+        val w = Protocol.welcome("pk", "n", "ct", "bob_2")
+        assertEquals("bob_2", ChatClient.assignedNick(w))
+        // An older host does not say; nonsense is not taken over.
+        assertEquals(null, ChatClient.assignedNick(kotlinx.serialization.json.JsonObject(w - "nick")))
+        assertEquals(null, ChatClient.assignedNick(Protocol.welcome("pk", "n", "ct", "x".repeat(41))))
+    }
+
+    // ── the password brake: slowing, bounded, never a lock-out (HM2) ──────────
 
     @Test
     fun delaysGrowThenCap() = runBlocking {
@@ -69,19 +81,33 @@ class SessionRulesTest {
     }
 
     @Test
-    fun checksNeverRunInParallel() = runBlocking {
-        var inside = 0
-        var peak = 0
-        val th = PasswordThrottle(sleep = {
-            inside++
-            peak = maxOf(peak, inside)
-            delay(10)
-            inside--
-        })
+    fun wrongGuessesDoNotHoldUpTheRightPassword() = runBlocking {
+        val asleep = AtomicInteger()
+        val wake = CompletableDeferred<Unit>()
+        val th = PasswordThrottle(sleep = { asleep.incrementAndGet(); wake.await() })
         th.check { false }                       // one failure: later checks wait
-        val results = (1..10).map { async { th.check { false } } }.awaitAll()
-        assertEquals(List(10) { false }, results)
-        assertEquals("guesses were being checked at the same time", 1, peak)
+        val wrong = List(6) { async { th.check { false } } }
+        val right = async { th.check { true } }
+        // All of them wait the same single delay, not one after the other.
+        withTimeout(5_000) { while (asleep.get() < 7) delay(5) }
+        wake.complete(Unit)
+        assertTrue(right.await())
+        assertEquals(List(6) { false }, wrong.awaitAll())
+    }
+
+    @Test
+    fun onlySoManyChecksWaitAtOnce() = runBlocking {
+        val wake = CompletableDeferred<Unit>()
+        val th = PasswordThrottle(sleep = { wake.await() })
+        th.check { false }
+        val busy = AtomicInteger()
+        val tries = List(PasswordThrottle.MAX_WAITING + 5) {
+            async { try { th.check { false } } catch (_: ThrottleBusy) { busy.incrementAndGet() } }
+        }
+        withTimeout(5_000) { while (busy.get() < 5) delay(5) }
+        wake.complete(Unit)
+        tries.awaitAll()
+        assertEquals("only the surplus is dropped", 5, busy.get())
     }
 
     @Test

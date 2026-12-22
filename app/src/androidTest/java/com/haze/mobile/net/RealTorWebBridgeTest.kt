@@ -51,6 +51,7 @@ class RealTorWebBridgeTest {
                 TorManager.startHiddenService(chatPort, httpPort)
             }
             println("published onion: $onion")
+            chat.setOnionAddress(onion!!)     // the bridge answers to no other name
             assertTrue("expected a .onion hostname, got: $onion", onion!!.endsWith(".onion"))
 
             // Descriptor propagation isn't instant — retry through a SEPARATE,

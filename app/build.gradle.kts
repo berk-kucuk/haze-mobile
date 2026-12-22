@@ -40,14 +40,15 @@ android {
     compileSdk = 37
 
     defaultConfig {
-        // Play Store identity (permanent once published). Reverse-DNS of the
-        // project domain haze.berkkucukk.com.tr. The in-code package/namespace
-        // stays com.haze.mobile — applicationId need not match it.
+        // Permanent identity: changing it makes every installed copy a different
+        // app that no longer updates. It is named after the project's former
+        // domain (the site is mazelinux.com.tr now) and stays that way. The
+        // in-code package/namespace is com.haze.mobile; the two need not match.
         applicationId = "tr.com.berkkucukk.haze"
         minSdk = 26
         targetSdk = 37   // Android 17; exceeds Play's API 36+ requirement (deadline 2026-08-31)
-        versionCode = 22
-        versionName = "1.1.0"
+        versionCode = 24
+        versionName = "1.1.2"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         ndk {

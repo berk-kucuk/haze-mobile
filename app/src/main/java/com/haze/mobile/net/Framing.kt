@@ -7,6 +7,9 @@ import java.io.OutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
+/** This frame cannot be sent; the connection itself is fine. */
+class FrameTooLarge : IOException("Message exceeds max size")
+
 /**
  * Wire framing — mirrors Haze's `network/protocol.py`:
  *   4-byte big-endian length prefix + JSON payload, max 1 MB.
@@ -15,7 +18,7 @@ object Framing {
     const val MAX_SIZE = 1 * 1024 * 1024
 
     fun writeMessage(out: OutputStream, payload: ByteArray) {
-        if (payload.size > MAX_SIZE) throw IOException("Message exceeds max size")
+        if (payload.size > MAX_SIZE) throw FrameTooLarge()
         val header = ByteBuffer.allocate(4).order(ByteOrder.BIG_ENDIAN).putInt(payload.size).array()
         out.write(header)
         out.write(payload)

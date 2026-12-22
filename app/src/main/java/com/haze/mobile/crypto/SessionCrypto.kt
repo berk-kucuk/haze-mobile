@@ -1,6 +1,5 @@
 package com.haze.mobile.crypto
 
-import android.util.Base64
 import org.bouncycastle.crypto.agreement.X25519Agreement
 import org.bouncycastle.crypto.digests.SHA256Digest
 import org.bouncycastle.crypto.generators.HKDFBytesGenerator
@@ -11,6 +10,7 @@ import org.bouncycastle.crypto.params.KeyParameter
 import org.bouncycastle.crypto.params.X25519PrivateKeyParameters
 import org.bouncycastle.crypto.params.X25519PublicKeyParameters
 import java.security.SecureRandom
+import java.util.Base64
 
 /**
  * Per-connection crypto state — the Kotlin twin of Haze's `crypto/e2e.py`.
@@ -121,8 +121,10 @@ class SessionCrypto {
         return if (off == out.size) out else out.copyOf(off)
     }
 
-    private fun encodeB64(bytes: ByteArray): String = Base64.encodeToString(bytes, Base64.NO_WRAP)
-    private fun decodeB64(s: String): ByteArray = Base64.decode(s, Base64.DEFAULT)
+    // java.util.Base64, as in WebE2E: same output, and it runs on a plain JVM.
+    // The MIME decoder skips line breaks, as android.util.Base64.DEFAULT did.
+    private fun encodeB64(bytes: ByteArray): String = Base64.getEncoder().encodeToString(bytes)
+    private fun decodeB64(s: String): ByteArray = Base64.getMimeDecoder().decode(s)
 
     companion object {
         private val INFO = "haze-protocol-v1".toByteArray(Charsets.US_ASCII)

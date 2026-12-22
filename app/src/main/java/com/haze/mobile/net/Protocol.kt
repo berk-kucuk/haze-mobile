@@ -21,6 +21,19 @@ object Protocol {
      */
     const val MAX_FILE_BYTES = 100 * 1024 * 1024
     const val MAX_FILE_CHUNKS = 512
+    /** base64 of one [CHUNK_SIZE] block, plus slack for padding. */
+    const val MAX_CHUNK_B64 = CHUNK_SIZE * 4 / 3 + 1024
+    /** Uploads one participant may have open at a time. Each costs every
+     *  receiver a reassembly buffer. */
+    const val MAX_UPLOADS_PER_SENDER = 8
+
+    // Text limits, applied by the host to what a guest sends (as desktop does).
+    const val MAX_CHAT_CHARS = 32767
+    const val MAX_REPLY_CHARS = 500
+    const val MAX_ID_CHARS = 64
+    const val MAX_DISAPPEAR_SECS = 7 * 24 * 3600
+    /** "[web]" + 20 + "_<n>", as on desktop. */
+    const val MAX_NICK_CHARS = 40
 
     /** Announces auth v2; the password is proven later, per challenge
      *  (crypto/SessionAuth.kt) — no reusable digest in the hello any more. */
@@ -97,11 +110,14 @@ object Protocol {
 
     // ── Host-side payloads ──────────────────────────────────────────────
 
-    fun welcome(hostPubB64: String, nonceB64: String, ctB64: String): JsonObject = buildJsonObject {
+    /** [nick] is the one this client got, which differs from the one it asked
+     *  for if that was taken. Older clients ignore it. */
+    fun welcome(hostPubB64: String, nonceB64: String, ctB64: String, nick: String): JsonObject = buildJsonObject {
         put("type", "welcome")
         put("public_key", hostPubB64)
         put("nonce", nonceB64)
         put("ciphertext", ctB64)
+        put("nick", nick)
     }
 
     fun challenge(nonceB64: String): JsonObject = buildJsonObject {

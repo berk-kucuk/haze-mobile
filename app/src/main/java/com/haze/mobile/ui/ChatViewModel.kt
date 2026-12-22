@@ -112,9 +112,13 @@ data class ChatUiState(
 private class SessionState(
     val id: String,
     val isHost: Boolean,
-    val nick: String,
+    /** What to ask the host for, also when reconnecting. */
+    val wantedNick: String,
     val password: String,
 ) {
+    /** Join mode: replaced by the nick the host gave us, which is what our
+     *  messages carry on everyone's screen. */
+    @Volatile var nick: String = wantedNick
     var hostOnion: String = ""
     var connecting: Boolean = true
     var connected: Boolean = false
@@ -300,7 +304,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         val onionAddr = if (trimmed.endsWith(".onion")) trimmed else "$trimmed.onion"
         if (!onionAddr.endsWith(".onion")) { _ui.update { it.copy(error = "Invalid address") }; return }
 
-        val s = SessionState(UUID.randomUUID().toString(), isHost = false, nick = cleanNick, password = password)
+        val s = SessionState(UUID.randomUUID().toString(), isHost = false, wantedNick = cleanNick, password = password)
         s.hostOnion = onionAddr
         s.status = "Starting Tor…"
         sessions[s.id] = s
@@ -360,7 +364,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         val cleanNick = nick(nickRaw)
         if (cleanNick.isEmpty()) { _ui.update { it.copy(error = "Nickname: letters, numbers, _ or - only") }; return }
 
-        val s = SessionState(UUID.randomUUID().toString(), isHost = true, nick = cleanNick, password = password)
+        val s = SessionState(UUID.randomUUID().toString(), isHost = true, wantedNick = cleanNick, password = password)
         s.status = "Starting Tor…"
         s.participants = listOf(cleanNick)
         sessions[s.id] = s
@@ -377,10 +381,8 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 s.server = srv
                 srv.start()
 
-                // Optional Tor Browser bridge on onion virtual port 80. Every
-                // event the host UI sees is also forwarded to browser clients
-                // (mirrors desktop's _NetBridge), so they observe the same
-                // stream native clients do.
+                // Optional Tor Browser bridge on onion virtual port 80. It
+                // registers with srv, which passes it every broadcast.
                 var httpPort: Int? = null
                 if (_ui.value.settings.allowWebAccess) {
                     var p = (40_000..60_000).random()
@@ -427,7 +429,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 val socksPort = startTor(s)
                 setConnectProgress(s, "Connecting to host…")
-                val c = ChatClient(s.hostOnion, s.nick, s.password, TorManager.LOOPBACK, socksPort) { ev -> handleEvent(s.id, ev) }
+                val c = ChatClient(s.hostOnion, s.wantedNick, s.password, TorManager.LOOPBACK, socksPort) { ev -> handleEvent(s.id, ev) }
                 s.client = c
                 c.start()
             } catch (e: Exception) {
@@ -646,16 +648,14 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun handleEventUnchecked(sid: String, ev: JsonObject) {
         val s = sessions[sid] ?: return
-        // Mirror every event to Tor Browser clients so they see the same stream
-        // native clients do (matches desktop's _NetBridge). Runs before the
-        // local handling below, and off the caller's thread, so a slow or dead
-        // browser socket can never stall the host's own UI update.
-        s.webServer?.let { web ->
-            viewModelScope.launch(Dispatchers.IO) { runCatching { web.broadcastEvent(ev) } }
-        }
         when (ev["type"]?.jsonPrimitive?.content) {
             "connected" -> {
                 s.connecting = false; s.connected = true; s.status = "Connected"; s.error = null
+                ev["nick"]?.jsonPrimitive?.content?.let { given ->
+                    s.nick = given
+                    if (given != s.wantedNick) s.messages = s.messages + ChatMessage(
+                        "", "Your name was taken; you are $given in this session.", isSystem = true)
+                }
                 // Handshake done → enter the chat (or just refresh the tab if not active).
                 if (s.id == activeId) { _ui.update { it.copy(addingSession = false) }; rebuildUi(Screen.Chat) } else touch(s)
                 updateForegroundService()
